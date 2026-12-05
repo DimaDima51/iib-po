@@ -86,7 +86,11 @@ WebMVideoDecoder::WebMVideoDecoder(const std::string& filePath):
     _bufferStride(0),
     _decodedBufferSize(0),
     _deltaSumm(0.0f),
-    _isLastFrameDecoded(false){
+    _isLastFrameDecoded(false), // Последний кадр пока не декодирован
+    _decodeRequested(false),    // Фоновому потоку пока не передано задание
+    _decodeBusy(false),         // Декодирование сейчас не выполняется
+    _decodeStop(false),         // Поток не получил команду завершиться
+    _decodeException(nullptr){
     
     // загрузка и инициализация
     int bufferInitStatus = loadDataStream();
@@ -103,6 +107,16 @@ WebMVideoDecoder::WebMVideoDecoder(const std::string& filePath):
 }
 
 WebMVideoDecoder::~WebMVideoDecoder(){
+    {
+        std::lock_guard<std::mutex> lock(_decodeMutex);
+        _decodeStop = true;
+    }
+    // Будим ожидающий поток и дожидаемся его завершения до освобождения ресурсов декодера.
+    _decodeCondition.notify_one();
+    if (_decodeThread.joinable()) {
+        _decodeThread.join();
+    }
+
     // буффер с изображением для обновления
     if(_decodedBuffer != nullptr){
         free(_decodedBuffer);
@@ -128,11 +142,13 @@ WebMVideoDecoder::~WebMVideoDecoder(){
 #pragma mark - Getters and setters
 
 WebMDecodeStatus WebMVideoDecoder::getStatus() const{
-    return _status;
+    // Статус читают из разных потоков, поэтому используем атомарное чтение
+    return _status.load();
 }
 
 void WebMVideoDecoder::setStatus(WebMDecodeStatus newStatus){
-    _status = newStatus;
+    // Атомарно публикуем новое состояние для основного и фонового потоков
+    _status.store(newStatus);
 }
 
 // фактический размер
@@ -149,8 +165,7 @@ vec2 WebMVideoDecoder::getVideoDisplaySize() const {
 
 // декодировали ли мы только что последний кадр видео?
 bool WebMVideoDecoder::isLastFrameDecoded(){
-    bool localCopy = _isLastFrameDecoded;
-    return localCopy;
+    return _isLastFrameDecoded.load();
 }
 
 #pragma mark - Logic
@@ -347,6 +362,14 @@ void WebMVideoDecoder::decodeNewFrame(){
 
     nestegg_packet* packet = nullptr;
     while (!decodingComplete) {
+        {
+            std::lock_guard<std::mutex> lock(_decodeMutex);
+            if (_decodeStop) {
+                // Объект уничтожается: выходим до освобождения его ресурсов.
+                return;
+            }
+        }
+
         speedtest_begin(READ);
         int r = 0;
         // читаем пакет пока не прочитается
@@ -501,14 +524,91 @@ void WebMVideoDecoder::decodeNewFrame(){
     }
 }
 
+void WebMVideoDecoder::decodeNewFrameAsync(){
+    {
+        // Защищаем состояние фонового потока от одновременного доступа.
+        std::lock_guard<std::mutex> lock(_decodeMutex);
+        // Не принимаем новое задание, если поток останавливается, уже занят или упал с ошибкой.
+        if (_decodeStop || _decodeBusy || _decodeException) {
+            return;
+        }
+
+        // Запускать декодирование можно только в состояниях, допускающих новый кадр.
+        const WebMDecodeStatus status = getStatus();
+        if (status != WebMDecodeStatus::READY &&
+            status != WebMDecodeStatus::WAIT_DECODE) {
+            return;
+        }
+
+        // Создаём рабочий поток один раз; дальше он ждёт новые задания.
+        if (!_decodeThread.joinable()) {
+            _decodeThread = std::thread(&WebMVideoDecoder::decodeThreadLoop, this);
+        }
+
+        // Сначала отмечаем задачу и занятость под блокировкой, затем будим поток.
+        _decodeBusy = true;
+        _decodeRequested = true;
+    }
+    // Уведомляем ожидающий поток, что кадр можно декодировать.
+    _decodeCondition.notify_one();
+}
+
+void WebMVideoDecoder::decodeThreadLoop(){
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(_decodeMutex);
+            // Спим, пока не поступит задание или запрос на остановку.
+            _decodeCondition.wait(lock, [this] {
+                return _decodeStop || _decodeRequested;
+            });
+            if (_decodeStop) {
+                return;
+            }
+            _decodeRequested = false;
+        }
+
+        std::exception_ptr error;
+        try {
+            // Доступ к контейнеру и кодеку выполняется только этим потоком.
+            decodeNewFrame();
+        } catch (...) {
+            error = std::current_exception();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(_decodeMutex);
+            if (error) {
+                _decodeException = error;
+                setStatus(WebMDecodeStatus::DECODE_ERROR);
+            }
+            _decodeBusy = false;
+        }
+    }
+}
+
 // сохраняем декодированные данные в текстуру
 void WebMVideoDecoder::copyDataToTexture(uint textureid){
+    // Не даём фоновому потоку менять буфер кадра, пока копируем его в текстуру.
+    std::unique_lock<std::mutex> lock(_decodeMutex);
+    if (_decodeBusy) {
+        // Кадр ещё готовится; попробуем скопировать его на следующем вызове.
+        return;
+    }
+    if (_decodeException) {
+        // Передаём ошибку фонового декодирования вызывающему коду в основном потоке.
+        std::exception_ptr error = _decodeException;
+        _decodeException = nullptr;
+        // Не держим mutex во время повторного выброса исключения.
+        lock.unlock();
+        std::rethrow_exception(error);
+    }
+
     // скопировать можно только раскодированный фрейм
     if (getStatus() != WebMDecodeStatus::DECODED) {
         return;
     }
     
-    // выводим в текстуру
+    // Эта функция вызывается из основного потока, где доступен OpenGL-контекст.
     if (_decodedBuffer) {
         // CODE HERE!!!
         glBindTexture(GL_TEXTURE_2D, textureid);  
@@ -550,4 +650,3 @@ float WebMVideoDecoder::getFrameDuration(){
     }
     return _curFrameDurationSec;
 }
-

@@ -131,7 +131,8 @@ float DrawManager::getFrameTime(){
 }
 
 void DrawManager::decodeNewFrame(){
-    _decoder->decodeNewFrame();
+    // Декодирование идёт в фоне, а загрузка текстуры остаётся в потоке с OpenGL-контекстом
+    _decoder->decodeNewFrameAsync();
     _decoder->copyDataToTexture(_texture);
 }
 
@@ -183,4 +184,3 @@ void DrawManager::drawTexture(){
     glDisable(GL_BLEND);
     glUseProgram (0);
 }
-

@@ -7,6 +7,10 @@
 #include <iostream>
 #include <memory>
 #include <glm.hpp>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <exception>
 extern "C" {
     #define HAVE_STDINT_H 1
     #include <nestegg/nestegg.h>
@@ -45,11 +49,12 @@ public:
     float getFrameDuration();
     void copyDataToTexture(uint textureid);
     void decodeNewFrame();          // декодирование
+    void decodeNewFrameAsync();
     bool isLastFrameDecoded();      // декодировали ли мы только что последний кадр видео?
     
 private:
     // meta
-    WebMDecodeStatus _status;
+    std::atomic<WebMDecodeStatus> _status;
     std::string _filePath;
     // file data
     std::shared_ptr<std::ifstream> _stream;
@@ -73,13 +78,22 @@ private:
     uint _bufferStride;
     size_t _decodedBufferSize;
     float _deltaSumm;
-    bool _isLastFrameDecoded;
+    std::atomic<bool> _isLastFrameDecoded;
+    // Синхронизация задания на декодирование и безопасного доступа к буферу кадра.
+    std::mutex _decodeMutex;
+    std::condition_variable _decodeCondition;
+    std::thread _decodeThread;
+    bool _decodeRequested; // Поток должен начать декодирование следующего кадра.
+    bool _decodeBusy;      // Декодер занят; готовый буфер пока нельзя копировать в текстуру.
+    bool _decodeStop;      // Запрос корректно завершить фоновый поток.
+    std::exception_ptr _decodeException; // Ошибка фонового потока передаётся основному.
     
 private:
     void setStatus(WebMDecodeStatus newStatus);
     int loadDataStream();
     int initializeWebMContainer();
     int initializeCodec();
+    void decodeThreadLoop();
 };
 
 typedef shared_ptr<WebMVideoDecoder> WebMVideoDecoderPtr;

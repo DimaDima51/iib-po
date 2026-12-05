@@ -5,6 +5,7 @@
 
 static unsigned char clampColor(long long value)
 {
+    // RGB-каналы хранятся в диапазоне одного байта.
     if (value < 0)
         return 0;
     if (value > 255)
@@ -17,6 +18,7 @@ void yuv420ToRGBA(uint width, uint height,
                   unsigned int ystride, unsigned int ustride, unsigned int vstride,
                   unsigned char *out)
 {
+    // Y задаётся для каждого пикселя, а U и V в формате 4:2:0 — для блока 2x2.
 #pragma clang loop vectorize(enable)
     for (uint j = 0; j < height; ++j)
     {
@@ -31,6 +33,7 @@ void yuv420ToRGBA(uint width, uint height,
             const long long U = uRow[i / 2] - 128;
             const long long V = vRow[i / 2] - 128;
 
+            // Переводим YUV в RGB по целочисленным коэффициентам и ограничиваем каналы диапазоном 0..255.
             const long long R = (Y * 100000 + 113983 * V) / 100000;
             const long long G = (Y * 100000 - 39465 * U - 58060 * V) / 100000;
             const long long B = (Y * 100000 + 203211 * U) / 100000;
@@ -48,6 +51,7 @@ void yuv420AToRGBA(uint width, uint height,
                    unsigned int ystride, unsigned int ustride, unsigned int vstride, unsigned int astride,
                    unsigned char *out)
 {
+    // Как и выше, но альфа-канал берётся из отдельной плоскости, а не задаётся непрозрачным.
 #pragma clang loop vectorize(enable)
     for (uint j = 0; j < height; ++j)
     {
@@ -80,6 +84,7 @@ void yuv420ToRGB(uint width, uint height,
                  unsigned int ystride, unsigned int ustride, unsigned int vstride,
                  unsigned char *out)
 {
+    // SSE обрабатывает четыре пикселя одновременно; оставшиеся пиксели пойдут через скалярный цикл.
     const __m128i zeroI = _mm_setzero_si128();
     const __m128 zero = _mm_setzero_ps();
     const __m128 max255 = _mm_set1_ps(255.0f);
@@ -100,6 +105,7 @@ void yuv420ToRGB(uint width, uint height,
         uint i = 0;
         for (; i < simdWidth; i += 4)
         {
+            // Читаем яркость четырёх пикселей и по две общие для них цветовые выборки U и V.
             uint32_t yBytes;
             uint16_t uBytes;
             uint16_t vBytes;
@@ -123,6 +129,7 @@ void yuv420ToRGB(uint width, uint height,
             const __m128 U = _mm_sub_ps(_mm_cvtepi32_ps(u32), offset);
             const __m128 V = _mm_sub_ps(_mm_cvtepi32_ps(v32), offset);
 
+            // Выполняем формулы YUV->RGB сразу для четырёх значений в SIMD-регистрах.
             __m128 R = _mm_add_ps(Y, _mm_mul_ps(rv, V));
             __m128 G = _mm_sub_ps(_mm_sub_ps(Y, _mm_mul_ps(gu, U)), _mm_mul_ps(gv, V));
             __m128 B = _mm_add_ps(Y, _mm_mul_ps(bu, U));
@@ -144,6 +151,7 @@ void yuv420ToRGB(uint width, uint height,
             _mm_storeu_si128(reinterpret_cast<__m128i *>(outRow + i * 4), rgba);
         }
 
+        // Хвост ширины, не кратный четырём, обрабатывается обычными операциями.
         for (; i < width; ++i)
         {
             const float Y = yRow[i];
@@ -181,5 +189,5 @@ U = -14713 * R / 100000 - 28886 * G / 100000 + 436 * B / 1000 + 128;
 V = 615 * R / 1000 - 51499 * G / 100000 - 10001 * B / 100000 + 128
 
 Для вычислений лучше домножить на 100000 и потом делить на 100000, чтобы не было потери точности!!!
-P.S.
+P.S. Выгоды это не принесло
 */
